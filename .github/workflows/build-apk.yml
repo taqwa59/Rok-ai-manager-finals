@@ -11,26 +11,124 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Extract Android project from ZIP
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, BadZipFile
+          import shutil
+
+          root = Path.cwd()
+          archives = list(root.glob("*.zip"))
+          if not archives:
+              raise SystemExit(
+                  "Tidak ada file ZIP di root repository. Upload ZIP source "
+                  "V6.3.0 ke root repository terlebih dahulu."
+              )
+
+          def priority(path):
+              name = path.name.lower()
+              return (
+                  0 if "v6.3.0" in name else 1,
+                  0 if "source" in name else 1,
+                  0 if "root" in name else 1,
+                  -path.stat().st_size,
+                  name,
+              )
+
+          selected = None
+          selected_prefix = None
+
+          for archive in sorted(archives, key=priority):
+              try:
+                  with ZipFile(archive) as zf:
+                      names = zf.namelist()
+                      matches = [
+                          n for n in names
+                          if n.replace("\\", "/").endswith("app/build.gradle.kts")
+                      ]
+                      for build_file in matches:
+                          prefix = build_file.replace("\\", "/")[:-len("app/build.gradle.kts")]
+                          manifest = prefix + "app/src/main/AndroidManifest.xml"
+                          if manifest in names:
+                              selected = archive
+                              selected_prefix = prefix
+                              break
+              except BadZipFile:
+                  continue
+              if selected:
+                  break
+
+          if not selected:
+              raise SystemExit(
+                  "Tidak menemukan ZIP yang berisi app/build.gradle.kts dan "
+                  "app/src/main/AndroidManifest.xml. Periksa ZIP source yang di-upload."
+              )
+
+          print(f"Menggunakan arsip: {selected.name}")
+          print(f"Folder sumber di dalam ZIP: {selected_prefix or '(root ZIP)'}")
+
+          with ZipFile(selected) as zf:
+              for info in zf.infolist():
+                  member = info.filename.replace("\\", "/")
+                  if not member.startswith(selected_prefix):
+                      continue
+                  relative = member[len(selected_prefix):]
+                  if not relative or relative.endswith("/"):
+                      continue
+                  # Jangan menimpa workflow yang sedang menjalankan build.
+                  if relative.startswith(".github/"):
+                      continue
+                  target = (root / relative).resolve()
+                  if root.resolve() not in target.parents:
+                      raise SystemExit(f"Path ZIP tidak aman: {member}")
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(info) as src, target.open("wb") as dst:
+                      shutil.copyfileobj(src, dst)
+
+          required = [
+              root / "app/build.gradle.kts",
+              root / "app/src/main/AndroidManifest.xml",
+              root / "settings.gradle.kts",
+          ]
+          missing = [str(x.relative_to(root)) for x in required if not x.is_file()]
+          if missing:
+              raise SystemExit("File proyek belum lengkap: " + ", ".join(missing))
+
+          print("Struktur proyek Android berhasil disiapkan.")
+          PY
+
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
+
       - name: Install Android SDK packages
         run: |
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
       - name: Verify Android app module
-        run: test -f app/build.gradle.kts && test -f app/src/main/AndroidManifest.xml
+        run: |
+          test -f app/build.gradle.kts
+          test -f app/src/main/AndroidManifest.xml
+          grep -q 'include(":app")' settings.gradle.kts
+
       - name: Build debug APK
         run: gradle --no-daemon :app:assembleDebug
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
